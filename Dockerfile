@@ -6,6 +6,7 @@ WORKDIR /workspace
 # Copy Gradle wrapper and build files
 COPY gradlew gradlew.bat settings.gradle build.gradle ./
 COPY gradle ./gradle
+COPY haos/luxtronic/config.yaml ./haos/luxtronic/config.yaml
 
 # Make wrapper executable (Linux)
 RUN chmod +x ./gradlew
