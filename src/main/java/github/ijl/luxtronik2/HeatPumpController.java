@@ -3,9 +3,11 @@ package github.ijl.luxtronik2;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
-import org.springframework.context.ApplicationContext;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -40,14 +42,14 @@ public class HeatPumpController {
     private static final int WRITE_VERIFICATION_ATTEMPTS = 3;
     private static final long WRITE_VERIFICATION_DELAY_MILLIS = 1_000;
 
-    private final ApplicationContext applicationContext;
+    private final Map<Class<? extends FormatConverter>, FormatConverter> convertersByType;
     private final HeatPumpSocketWrapper heatPumpSocketWrapper;
 
     private final Map<Integer, Calculations> calculationsMap = EnumConstantsMap.buildFrom(Calculations.class);
     private final Map<Integer, Parameters> parametersMap = EnumConstantsMap.buildFrom(Parameters.class);
 
-    public HeatPumpController(ApplicationContext applicationContext, HeatPumpSocketWrapper heatPumpSocketWrapper) {
-        this.applicationContext = applicationContext;
+    public HeatPumpController(final List<FormatConverter> converters, final HeatPumpSocketWrapper heatPumpSocketWrapper) {
+        convertersByType = converters.stream().collect(Collectors.toUnmodifiableMap(FormatConverter::getClass, Function.identity()));
         this.heatPumpSocketWrapper = heatPumpSocketWrapper;
     }
 
@@ -158,8 +160,7 @@ public class HeatPumpController {
         log.debug("value: " + pValue);
 
         try {
-            final FormatConverter converter = applicationContext.getBean(pConverter);
-            // shouldn't be null
+            final FormatConverter converter = converterFor(pConverter);
             final Integer value = converter.convertToHeatPumpFormat(pValue);
             log.debug("Converted value: " + value);
 
@@ -236,10 +237,18 @@ public class HeatPumpController {
                 }
             }
 
-            final FormatConverter conv = applicationContext.getBean(convClass);
+            final FormatConverter conv = converterFor(convClass);
             dataMap.put(name, conv.convertToHumanReadable(pBuffer.getInt()));
         }
 
         return dataMap;
+    }
+
+    private FormatConverter converterFor(final Class<? extends FormatConverter> converterClass) {
+        final FormatConverter converter = convertersByType.get(converterClass);
+        if (converter == null) {
+            throw new IllegalStateException("No converter registered for " + converterClass.getName());
+        }
+        return converter;
     }
 }

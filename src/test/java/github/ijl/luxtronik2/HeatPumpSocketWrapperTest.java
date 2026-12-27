@@ -12,17 +12,18 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
-import org.springframework.context.ApplicationContext;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
 import github.ijl.luxtronik2.config.ServiceProperties;
 import github.ijl.luxtronik2.format.input.TemperatureDeltaConverter;
+import github.ijl.luxtronik2.format.output.TemperatureConverter;
 
 public class HeatPumpSocketWrapperTest {
     @Test
@@ -124,16 +125,29 @@ public class HeatPumpSocketWrapperTest {
         final ServiceProperties properties = new ServiceProperties();
         properties.setMinTemperatureDelta(-5F);
         properties.setMaxTemperatureDelta(5F);
-        final ApplicationContext applicationContext = mock(ApplicationContext.class);
-        when(applicationContext.getBean(TemperatureDeltaConverter.class)).thenReturn(new TemperatureDeltaConverter(properties));
         final HeatPumpSocketWrapper wrapper = mock(HeatPumpSocketWrapper.class);
         when(wrapper.request(3002, 1, 10)).thenReturn(intBuffer(3002, 10));
         when(wrapper.request(3003, 0)).thenReturn(intBuffer(0, 5, 0, 0, 0), intBuffer(0, 10, 0, 0, 0));
-        final HeatPumpController controller = new HeatPumpController(applicationContext, wrapper);
+        final HeatPumpController controller = new HeatPumpController(List.of(new TemperatureDeltaConverter(properties)), wrapper);
 
         Assert.assertEquals(controller.heating("TemperatureDelta", "1.0"), "200 OK");
         verify(wrapper).request(3002, 1, 10);
         verify(wrapper, times(2)).request(3003, 0);
+    }
+
+    @Test
+    public void missingMappedConverterFailsExplicitly() throws IOException {
+        final HeatPumpSocketWrapper wrapper = mock(HeatPumpSocketWrapper.class);
+        final int[] calculationValues = new int[183];
+        when(wrapper.request(3004, 0)).thenReturn(intBuffer(calculationValues));
+        final HeatPumpController controller = new HeatPumpController(List.of(), wrapper);
+
+        try {
+            controller.calculations();
+            Assert.fail("Expected missing converter to fail");
+        } catch (final IllegalStateException e) {
+            Assert.assertTrue(e.getMessage().contains(TemperatureConverter.class.getName()));
+        }
     }
 
     private static ServiceProperties propertiesFor(final ServerSocket server) {

@@ -16,6 +16,7 @@ ports:
 ports_description:
   8080/tcp: "Optional REST API and Swagger UI"
 webui: "http://[HOST]:[PORT:8080]"
+watchdog: "http://[HOST]:[PORT:8080]/actuator/health"
 options:
   SPRING_PROFILES_ACTIVE: "haos"
   HEATPUMP_IP: "192.168.178.6"
