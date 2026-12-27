@@ -16,7 +16,11 @@ plugins {
 }
 
 group = 'github.ijl'
-version = '0.0.3-SNAPSHOT'
+def haosVersionMatcher = file('haos/luxtronic/config.yaml').getText('UTF-8') =~ /(?m)^version:\s*["']?([^"'\s]+)["']?\s*$/
+if (!haosVersionMatcher.find()) {
+  throw new GradleException('Could not read version from haos/luxtronic/config.yaml')
+}
+version = haosVersionMatcher.group(1)
 
 ext {
   lombokVersion = '1.18.46'

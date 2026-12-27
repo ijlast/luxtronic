@@ -1,5 +1,5 @@
 name: "Luxtronic Bridge"
-version: "0.1.0"
+version: "0.2.0"
 slug: "luxtronic_bridge"
 description: "Connect a Luxtronic II heat pump to Home Assistant over MQTT."
 url: "https://github.com/ijlast/luxtronic"
