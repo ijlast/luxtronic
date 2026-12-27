@@ -1,7 +1,7 @@
 package github.ijl.luxtronik2;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -37,6 +37,9 @@ import github.ijl.luxtronik2.param.HeatingParameter;
 @RequestMapping("luxtronic")
 @Slf4j
 public class HeatPumpController {
+    private static final int WRITE_VERIFICATION_ATTEMPTS = 3;
+    private static final long WRITE_VERIFICATION_DELAY_MILLIS = 1_000;
+
     private final ApplicationContext applicationContext;
     private final HeatPumpSocketWrapper heatPumpSocketWrapper;
 
@@ -58,7 +61,7 @@ public class HeatPumpController {
     @GetMapping(path = "/parameters", produces = MediaType.APPLICATION_JSON_VALUE)
     public Map<String, String> parameters() {
         log.debug("/parameters called!");
-        return getParameters(3003, false, 0);
+        return getParameters(3003, 0);
     }
 
     /**
@@ -71,34 +74,32 @@ public class HeatPumpController {
     @GetMapping(path = "/parameter/{parameter}", produces = MediaType.APPLICATION_JSON_VALUE)
     public String parameter(final @PathVariable("parameter") String pParameter) {
         log.debug("/parameter/" + pParameter + " called!");
-        final Map<String, String> result = getParameters(3003, false, 0);
+        final Map<String, String> result = getParameters(3003, 0);
         return result.get(pParameter);
     }
 
     /**
-     * To read parameters send 3003 0000 (0x00 0x00 0x0b 0xbb 0x00 0x00 0x00 0x00)
-     * The Luxtronik responds with the command (4 bytes) and the number of
-     * parameters that follow (4 bytes), also formatted big endian.
+     * To read calculations send 3004 0000. The Luxtronik responds with the command,
+     * status, value count and calculation values, formatted big endian.
      *
      * @return
      */
     @GetMapping(path = "/calculations", produces = MediaType.APPLICATION_JSON_VALUE)
     public Map<String, String> calculations() {
         log.debug("/calcuations called!");
-        return getParameters(3004, true, 10);
+        return getParameters(3004, 10);
     }
 
     /**
-     * To read parameters send 3003 0000 (0x00 0x00 0x0b 0xbb 0x00 0x00 0x00 0x00)
-     * The Luxtronik responds with the command (4 bytes) and the number of
-     * parameters that follow (4 bytes), also formatted big endian.
+     * To read calculations send 3004 0000. The Luxtronik responds with the command,
+     * status, value count and calculation values, formatted big endian.
      *
      * @return
      */
     @GetMapping(path = "/calculation/{parameter}", produces = MediaType.APPLICATION_JSON_VALUE)
     public String calculation(final @PathVariable("parameter") String pParameter) {
         log.debug("/calculation/" + pParameter + " called!");
-        final Map<String, String> result = getParameters(3004, true, 10);
+        final Map<String, String> result = getParameters(3004, 10);
         return result.get(pParameter);
     }
 
@@ -152,8 +153,6 @@ public class HeatPumpController {
      * this version!
      */
     private String setParameter(final Enum<?> pParameter, final Integer pEnumValue, final @NonNull Class<? extends FormatConverter> pConverter, final String pValue) {
-        HttpStatus status = HttpStatus.OK;
-
         log.debug("Parameter: " + pParameter.name());
         log.debug("Converter class: " + pConverter);
         log.debug("value: " + pValue);
@@ -165,14 +164,30 @@ public class HeatPumpController {
             log.debug("Converted value: " + value);
 
             synchronized (heatPumpSocketWrapper) {
-                heatPumpSocketWrapper.write(3002, pEnumValue, value);
-                heatPumpSocketWrapper.read(2);
+                heatPumpSocketWrapper.request(3002, pEnumValue, value);
+                Integer actualValue = null;
+                for (int attempt = 1; attempt <= WRITE_VERIFICATION_ATTEMPTS; attempt++) {
+                    final ByteBuffer response = heatPumpSocketWrapper.request(3003, 0);
+                    actualValue = response.getInt(pEnumValue * HeatPumpSocketWrapper.BYTES_PER_INT);
+                    if (actualValue.equals(value)) {
+                        return HttpStatus.OK.toString();
+                    }
+                    log.warn("Write verification attempt {} for {} returned {}, expected {}", attempt, pParameter.name(), actualValue, value);
+                    if (attempt < WRITE_VERIFICATION_ATTEMPTS) {
+                        Thread.sleep(WRITE_VERIFICATION_DELAY_MILLIS);
+                    }
+                }
+                log.error("Write verification failed for {}: expected {}, read back {}", pParameter.name(), value, actualValue);
+                throw new ParameterRuntimeException("Heat pump did not apply parameter " + pParameter.name(),
+                        new IllegalStateException("Expected " + value + " but read back " + actualValue));
             }
-        } catch (Exception e) {
-            log.error("setParameter: Exception Writing Parameter", e);
-            throw new ParameterRuntimeException("setParameter: Exception Writing Parameter", e);
+        } catch (final IOException e) {
+            log.error("setParameter: Exception writing or verifying parameter", e);
+            throw new ParameterRuntimeException("setParameter: Exception writing or verifying parameter", e);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ParameterRuntimeException("setParameter: Interrupted while verifying parameter", e);
         }
-        return status.toString();
     }
 
     /**
@@ -181,25 +196,22 @@ public class HeatPumpController {
      *
      * @param pCommand
      *            command to send
-     * @param pReadStatus
-     *            whether or not to expect the extra status information when reading
-     *            response.
+     * @param pSkip
+     *            number of leading integer values to skip when mapping
+     *            calculations.
      * @return data read from the server.
      */
-    private Map<String, String> getParameters(final int pCommand, final boolean pReadStatus, final int pSkip) {
-        Map<String, String> result = Collections.emptyMap();
+    private Map<String, String> getParameters(final int pCommand, final int pSkip) {
         try {
             synchronized (heatPumpSocketWrapper) {
-                heatPumpSocketWrapper.write(pCommand, 0);
-                final ByteBuffer output = heatPumpSocketWrapper.read(pReadStatus);
+                final ByteBuffer output = heatPumpSocketWrapper.request(pCommand, 0);
                 output.position(pSkip * HeatPumpSocketWrapper.BYTES_PER_INT);
-                result = byteBufferToMap(output, pReadStatus);
+                return byteBufferToMap(output, pCommand == 3004);
             }
-        } catch (final Exception e) {
+        } catch (final IOException e) {
             log.error("Exception Reading Parameter", e);
             throw new ParameterRuntimeException("getParameter: Exception Reading Parameter", e);
         }
-        return result;
     }
 
     private Map<String, String> byteBufferToMap(final ByteBuffer pBuffer, boolean pUseCalculations) {

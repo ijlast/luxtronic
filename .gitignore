@@ -29,3 +29,8 @@ build
 
 # MQTT files
 luxtronik-*
+!.github/skills/luxtronik-ii-protocol/
+!.github/skills/luxtronik-ii-protocol/SKILL.md
+
+# structurizr files
+architecture/.structurizr/

@@ -1,4 +1,6 @@
 workspace "Luxtronik Architecture" {
+    
+    !identifiers hierarchical
 
     model {
 
@@ -19,4 +21,7 @@ workspace "Luxtronik Architecture" {
         luxtronikBridge -> luxtronikController "Communicates using the proprietary Luxtronik protocol"
     }
 
+    views {
+
+    }
 }

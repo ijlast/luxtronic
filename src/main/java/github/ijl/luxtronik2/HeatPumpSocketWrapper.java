@@ -1,14 +1,14 @@
 package github.ijl.luxtronik2;
 
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.net.SocketException;
-import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.time.Duration;
+import java.util.Arrays;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -18,190 +18,234 @@ import org.springframework.stereotype.Service;
 import lombok.extern.slf4j.Slf4j;
 
 import github.ijl.luxtronik2.config.ServiceProperties;
+import github.ijl.luxtronik2.config.v161.Calculations;
+import github.ijl.luxtronik2.config.v161.Parameters;
 
-/**
- * Owns the TCP connection used for Luxtronic protocol requests. After a socket
- * failure, writes are retried up to three times; if they still fail, the
- * process exits so a container restart policy can reset the connection.
- * Graduated retry backoff (up to an hour before exiting) is a future
- * reliability goal and is not implemented here.
- */
 @Service
 @Slf4j
 public final class HeatPumpSocketWrapper implements AutoCloseable {
     public static final int BYTES_PER_INT = 4;
 
+    private static final int READ_TIMEOUT_MILLIS = 10_000;
+    private static final int CONNECT_TIMEOUT_MILLIS = 10_000;
+    private static final int MAX_RESPONSE_VALUES = 4096;
+    private static final int FIRST_FIRMWARE_VERSION_INDEX = 81;
+    private static final int LAST_FIRMWARE_VERSION_INDEX = 90;
+    private static final int MIN_PARAMETER_VALUES = Arrays.stream(Parameters.values()).mapToInt(Parameters::getIntegerValue).max().orElseThrow() + 1;
+    private static final int MIN_CALCULATION_VALUES = Arrays.stream(Calculations.values()).mapToInt(Calculations::getIntegerValue).max().orElseThrow() + 1;
+    private static final Duration MAX_RECOVERY_DURATION = Duration.ofHours(1);
+    private static final long INITIAL_RETRY_DELAY_MILLIS = 1_000;
+    private static final long MAX_RETRY_DELAY_MILLIS = Duration.ofMinutes(5).toMillis();
+
     private final ServiceProperties properties;
     private Socket socket;
-    private volatile int failCount = 0;
 
     public HeatPumpSocketWrapper(final ServiceProperties properties) {
         this.properties = properties;
     }
 
-    /**
-     * Opens a socket based on the configuration
-     *
-     * @return Socket, connected to the heatpump
-     * @throws UnknownHostException
-     * @throws IOException
-     */
     @PostConstruct
-    protected void connect() throws IOException {
-        if (socket == null || !socket.isConnected()) {
-            final InetAddress address = InetAddress.getByName(properties.getIp());
-            log.info("Opening heat pump connection...");
-            log.info("Using IP Address: " + properties.getIp());
-            log.info("Using Port: " + properties.getPort());
-            socket = new Socket(address.getHostAddress(), Integer.parseInt(properties.getPort()));
-            socket.setKeepAlive(false);
-        }
+    protected synchronized void initializeConnection() throws IOException {
+        executeWithRecovery(() -> null);
     }
 
-    /**
-     * Closes the socket.
-     *
-     * @param pSocket
-     * @throws IOException
-     */
     @PreDestroy
     @Override
-    public void close() throws Exception {
-        log.info("Closing heat pump connection!");
+    public synchronized void close() throws IOException {
         if (socket != null) {
-            socket.close();
+            log.info("Closing heat pump connection");
+            final Socket currentSocket = socket;
             socket = null;
+            currentSocket.close();
         }
     }
 
     /**
-     * Reads data back variable amounts of data via the socket
+     * Sends one protocol command and reads its complete response. Commands are
+     * retried from the beginning after a connection or response-integrity failure.
      *
-     * @param pContainsStatus
-     *            set to true if reading back after 3004 (Read calculations)
-     *            otherwise leave it as false.
-     * @return ByteBuffer contain the data returned by the read.
+     * @param command
+     *            protocol command (3002, 3003 or 3004)
+     * @param arguments
+     *            command arguments
+     * @return returned values for reads, or command and value for a 3002 response
      * @throws IOException
+     *             if the operation is interrupted or cannot be completed
      */
-    public ByteBuffer read(final boolean pContainsStatus) throws IOException {
-        connect();
-        // First read back the command that was issued.
-        final InputStream is = socket.getInputStream();
-        final ByteBuffer buffer = createBigEndianByteBuffer(BYTES_PER_INT);
-        is.read(buffer.array());
-        log.debug("Read command value: " + buffer.getInt());
-
-        // Now read back the status value if necessary e.g. 3004 command.
-        if (pContainsStatus) {
-            buffer.clear();
-            is.read(buffer.array());
-            log.debug("Read status value: " + buffer.getInt());
-        }
-
-        // Now read back the amount of integer data that is being returned by the
-        // heat pump
-        buffer.clear();
-        is.read(buffer.array());
-        int remaining = buffer.getInt();
-
-        // Finally, read back all the data (integers, not bytes!)
-        int read = 0;
-        final int size = remaining * BYTES_PER_INT;
-        final ByteBuffer data = createBigEndianByteBuffer(size);
-        while (read < size) {
-            read += is.read(data.array(), read, size - read);
-            log.debug("Bytes read: " + read + " / " + size);
-        }
-        return data;
+    public synchronized ByteBuffer request(final int command, final int... arguments) throws IOException {
+        validateRequest(command, arguments);
+        return executeWithRecovery(() -> {
+            writeRequest(command, arguments);
+            return switch (command) {
+                case 3002 -> readFixedResponse(command);
+                case 3003 -> readVariableResponse(command, false, MIN_PARAMETER_VALUES);
+                case 3004 -> readVariableResponse(command, true, MIN_CALCULATION_VALUES);
+                default -> throw new IllegalArgumentException("Unsupported Luxtronik command: " + command);
+            };
+        });
     }
 
-    /**
-     * Reads back fixed amounts of data via the socket. When command 3002
-     * (setParameter) is sent to the heat pump it should respond with 1) command (4
-     * bytes) 2) the parameter value (4 bytes)
-     *
-     * @param pData
-     * @return
-     * @throws IOException
-     */
-    public ByteBuffer read(final int pCount) throws IOException {
-        log.debug("read: reading " + pCount + "bytes of data ");
-        connect();
-        final ByteBuffer readBuffer = createBigEndianByteBuffer(BYTES_PER_INT * pCount);
-        // Read the result
-        final InputStream is = socket.getInputStream();
-        is.read(readBuffer.array());
-        dump(readBuffer);
-        return readBuffer;
+    private void validateRequest(final int command, final int[] arguments) {
+        final int expectedArguments = switch (command) {
+            case 3002 -> 2;
+            case 3003, 3004 -> 1;
+            default -> throw new IllegalArgumentException("Unsupported Luxtronik command: " + command);
+        };
+        if (arguments.length != expectedArguments) {
+            throw new IllegalArgumentException("Command " + command + " expects " + expectedArguments + " arguments");
+        }
     }
 
-    /**
-     * Writes to the heat pump, a command and variable amounts of data
-     *
-     * @param pCommand
-     *            the command, must be present.
-     * @param pData
-     *            variables amounts of data.
-     * @return
-     * @throws IOException
-     */
-    public ByteBuffer write(final int pCommand, final int... pData) throws Exception {
+    private <T> T executeWithRecovery(final IOOperation<T> operation) throws IOException {
+        final long recoveryStartedAt = System.nanoTime();
+        long retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS;
+        IOException lastFailure = null;
+
+        while (true) {
+            if (lastFailure != null && System.nanoTime() - recoveryStartedAt >= MAX_RECOVERY_DURATION.toNanos()) {
+                log.error("Unable to communicate with the heat pump for {}. Exiting for container restart.", MAX_RECOVERY_DURATION, lastFailure);
+                System.exit(1);
+                throw new IOException("System.exit returned unexpectedly", lastFailure);
+            }
+
+            try {
+                connectIfNeeded();
+                return operation.execute();
+            } catch (final IOException e) {
+                lastFailure = e;
+                discardSocket();
+                final long elapsedMillis = Duration.ofNanos(System.nanoTime() - recoveryStartedAt).toMillis();
+                final long remainingMillis = MAX_RECOVERY_DURATION.toMillis() - elapsedMillis;
+                final long delayMillis = Math.min(retryDelayMillis, Math.max(remainingMillis, 0));
+                log.warn("Heat pump communication failed; retrying in {} ms", delayMillis, e);
+                sleepBeforeRetry(delayMillis, e);
+                retryDelayMillis = Math.min(retryDelayMillis * 2, MAX_RETRY_DELAY_MILLIS);
+            }
+        }
+    }
+
+    private void connectIfNeeded() throws IOException {
+        if (socket != null && socket.isConnected() && !socket.isClosed() && !socket.isInputShutdown() && !socket.isOutputShutdown()) {
+            return;
+        }
+
+        discardSocket();
+        final int port = Integer.parseInt(properties.getPort());
+        final Socket newSocket = new Socket();
         try {
-            connect();
-            // Create the buffer with at least 4 bytes.
-            final ByteBuffer writeBuffer = createBigEndianByteBuffer(BYTES_PER_INT * (1 + pData.length));
-
-            // Write the command
-            log.debug("write: sending values to heatpump: ");
-            writeBuffer.putInt(pCommand);
-            log.debug("write: " + pCommand);
-            // Write the data, if any.
-            for (int i = 0; i < pData.length; i++) {
-                writeBuffer.putInt(pData[i]);
-                log.debug("write: " + pData[i]);
+            newSocket.connect(new InetSocketAddress(properties.getIp(), port), CONNECT_TIMEOUT_MILLIS);
+            newSocket.setKeepAlive(true);
+            newSocket.setSoTimeout(READ_TIMEOUT_MILLIS);
+            socket = newSocket;
+            log.info("Connected to heat pump at {}:{}", properties.getIp(), port);
+        } catch (final IOException e) {
+            try {
+                newSocket.close();
+            } catch (final IOException closeException) {
+                e.addSuppressed(closeException);
             }
+            throw e;
+        }
+    }
 
-            // Send the data.
-            writeBuffer.flip();
-            final OutputStream os = socket.getOutputStream();
-            os.write(writeBuffer.array());
-            os.flush();
-            failCount = 0;
-            return writeBuffer;
-        } catch (final SocketException _) {
-            if (failCount++ < 3) {
-                close();
-                return write(pCommand, pData);
-            } else {
-                System.exit(1); // should trigger restart or docker container
-                return null;
+    private void writeRequest(final int command, final int... arguments) throws IOException {
+        final DataOutputStream output = new DataOutputStream(socket.getOutputStream());
+        output.writeInt(command);
+        for (final int argument : arguments) {
+            output.writeInt(argument);
+        }
+        output.flush();
+    }
+
+    private ByteBuffer readFixedResponse(final int expectedCommand) throws IOException {
+        final DataInputStream input = new DataInputStream(socket.getInputStream());
+        final int actualCommand = input.readInt();
+        if (actualCommand != expectedCommand) {
+            throw new IOException("Expected response command " + expectedCommand + " but received " + actualCommand);
+        }
+
+        final ByteBuffer response = createBigEndianByteBuffer(2 * BYTES_PER_INT);
+        response.putInt(actualCommand);
+        response.putInt(input.readInt());
+        response.flip();
+        return response;
+    }
+
+    private ByteBuffer readVariableResponse(final int expectedCommand, final boolean containsStatus, final int minimumValueCount) throws IOException {
+        final DataInputStream input = new DataInputStream(socket.getInputStream());
+        final int actualCommand = input.readInt();
+        if (actualCommand != expectedCommand) {
+            throw new IOException("Expected response command " + expectedCommand + " but received " + actualCommand);
+        }
+
+        if (containsStatus) {
+            log.debug("Read response status: {}", input.readInt());
+        }
+
+        final int valueCount = input.readInt();
+        if (valueCount < minimumValueCount || valueCount > MAX_RESPONSE_VALUES) {
+            throw new IOException("Invalid response value count " + valueCount + " for command " + expectedCommand);
+        }
+
+        final ByteBuffer values = createBigEndianByteBuffer(valueCount * BYTES_PER_INT);
+        for (int i = 0; i < valueCount; i++) {
+            values.putInt(input.readInt());
+        }
+        values.flip();
+
+        if (expectedCommand == 3004) {
+            validateFirmwareVersion(values);
+        }
+        return values;
+    }
+
+    private void validateFirmwareVersion(final ByteBuffer values) throws IOException {
+        final StringBuilder version = new StringBuilder();
+        for (int index = FIRST_FIRMWARE_VERSION_INDEX; index <= LAST_FIRMWARE_VERSION_INDEX; index++) {
+            final int character = values.getInt(index * BYTES_PER_INT);
+            if (character == 0) {
+                continue;
+            }
+            if (character < 32 || character > 126) {
+                throw new IOException("Invalid firmware version character at calculation index " + index);
+            }
+            version.append((char) character);
+        }
+        if (version.isEmpty()) {
+            throw new IOException("The calculation response did not contain a firmware version");
+        }
+        log.debug("Read firmware version: {}", version);
+    }
+
+    private void discardSocket() {
+        if (socket != null) {
+            final Socket currentSocket = socket;
+            socket = null;
+            try {
+                currentSocket.close();
+            } catch (final IOException e) {
+                log.debug("Error closing failed heat pump connection", e);
             }
         }
     }
 
-    public void dump(final ByteBuffer pBuffer) {
-        for (int i = pBuffer.position(); i < pBuffer.limit(); i++) {
-            byte value = pBuffer.get();
-            log.debug(i + ", " + Integer.toHexString(Byte.toUnsignedInt(value)));
+    private void sleepBeforeRetry(final long delayMillis, final IOException cause) throws IOException {
+        try {
+            Thread.sleep(delayMillis);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            final IOException interrupted = new IOException("Interrupted while waiting to reconnect to the heat pump", e);
+            interrupted.addSuppressed(cause);
+            throw interrupted;
         }
     }
 
-    public void dumpInt(final ByteBuffer pBuffer) {
-        for (int i = pBuffer.position(); i < pBuffer.limit(); i += BYTES_PER_INT) {
-            int value = pBuffer.getInt();
-            log.debug(i + " ,\t " + value + ",\t " + ((char) value));
-        }
+    private ByteBuffer createBigEndianByteBuffer(final int bytes) {
+        return ByteBuffer.allocate(bytes).order(ByteOrder.BIG_ENDIAN);
     }
 
-    /**
-     * Convenience method for big endian byte buffer.
-     *
-     * @param pBytes
-     * @return
-     */
-    private ByteBuffer createBigEndianByteBuffer(final int pBytes) {
-        final ByteBuffer buffer = ByteBuffer.allocate(pBytes);
-        buffer.order(ByteOrder.BIG_ENDIAN);
-        return buffer;
+    @FunctionalInterface
+    private interface IOOperation<T> {
+        T execute() throws IOException;
     }
 }

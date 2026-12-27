@@ -1,74 +1,58 @@
-# Copilot instructions for luxtronic
+# Copilot Instructions
 
-Quick commands
+## Technology
 
-- Build (full):
-  - Unix/macOS: ./gradlew clean build
-  - Windows (PowerShell/CMD): .\gradlew.bat clean build
-- Run tests (all):
-  - ./gradlew test
-- Run a single test class (TestNG):
-  - ./gradlew test --tests "enums.EnumConstantsMapTest"
-  - Pattern example: ./gradlew test --tests "*EnumConstantsMapTest"
-- Run a single test method:
-  - ./gradlew test --tests "com.example.YourTestClass.yourTestMethod"
-- Run the application locally (Spring Boot):
-  - ./gradlew bootRun
-- Create runnable jar (bootJar):
-  - ./gradlew bootJar  -> build/libs/luxtronic-<version>.jar
-  - Run the jar: java -jar build/libs/luxtronic-<version>.jar
-- Docker (Raspberry Pi image referenced in README):
-  - docker build -t luxtronic:local .
+- Java 25 (LTS)
+- Spring Boot 4.1
+- Gradle 9.x
+- Home Assistant
+- MQTT
+- OpenAPI / Swagger
 
-Notes about linting
+## Architecture
 
-- Spotless is configured for Java formatting using Eclipse formatter (max line length 180). Config file: .github/eclipse-formatter.xml
-  - ./gradlew spotlessApply   # apply formatting
-  - ./gradlew spotlessCheck   # verify formatting (CI should run this)
-  - To use Checkstyle instead, add the Checkstyle Gradle plugin and a ruleset.
+The source of truth for architecture is:
 
-High-level architecture
+```text
+architecture/
+```
 
-- Purpose: Spring Boot REST service acting as a virtual Fibaro HC2 device to control a Luxtronic II (v1.6.1) heatpump.
-- Main entry point: github.ijl.Application (Spring Boot @SpringBootApplication).
-- Heat-pump service package: github.ijl.luxtronik2.
-- Core components:
-  - HeatPumpController: REST endpoints that present virtual device behaviour expected by Fibaro HC2.
-  - HeatPumpSocketWrapper: low-level TCP socket communication with the physical heatpump (protocol framing, request/response management).
-  - format.*: converters and mappers that translate between domain values and the heatpump protocol representations.
-  - config/v161: versioned protocol parsing and parameter models for Luxtronic v1.6.1.
-  - ServiceProperties (configuration binding): central place for heatpump.ip, port and parameter bounds from application.yml.
-- Runtime config: src/main/resources/application.yml (heatpump.* values) — change values here or via Spring profiles / environment variables.
-- Tests: TestNG-based tests under src/test/java. Some examples live in package `enums`.
+Before making architectural changes review:
 
-Key conventions & repository patterns
+- architecture/model.dsl
+- architecture/decisions.md
+- architecture/README.md
 
-- Versioned protocol code: add new protocol versions under src/main/java/.../config/v{version} following the v161 layout.
-- Converters: implement new mappings under format.input or format.output and wire through FormatConverter / OneToOneConverter patterns used across the codebase.
-- Exceptions: domain and validation errors have dedicated exception classes in the exception package (e.g., InvalidParameterException). Prefer these for validation failures.
-- Configuration: use ServiceProperties to centralize bounds and defaults (application.yml keys under `heatpump:`).
-- Tests: prefer TestNG patterns used in the project and run via Gradle wrapper.
-- Build environment: build.gradle declares a Java toolchain (languageVersion = 21). CI workflow (.github/workflows/gradle.yml) sets up JDK 17 — validate local JDK/toolchain compatibility if builds fail.
-- Always use the Gradle wrapper (./gradlew) to ensure consistent Gradle and toolchain behaviour.
+## Development Rules
 
-Assistant / agent configs discovered
+- Always use the Gradle wrapper.
+- Preserve compatibility with Java 25.
+- Prefer extending existing patterns over introducing new ones.
+- Reuse existing FormatConverter implementations where possible.
+- Add or update tests when modifying behaviour.
+- Update architecture documentation when making architectural changes.
 
-- Existing file: .github/copilot-instructions.md (this file).
-- No CLAUDE.md, .cursorrules, AGENTS.md, .windsurfrules, or other assistant rule files were found.
+## Current Architecture Constraints
 
-Where to look next
+- HeatPumpController currently contains orchestration and protocol coordination logic.
+- The project currently does not contain a dedicated service layer.
+- Do not introduce Home Assistant specific behaviour into protocol components.
 
-- src/main/java/github/ijl/luxtronic — main application and controller logic
-- src/main/java/github/ijl/luxtronic/format — converters and parsing
-- src/main/java/github/ijl/luxtronic/config/v161 — protocol/version-specific logic
-- src/main/resources/application.yml — runtime config
-- .github/workflows/gradle.yml — CI build steps
+## Task-Specific Guidance
 
-Need changes?
+- For Luxtronik II protocol communication, v1.6.1 mappings, framing, or value conversion, use `.github/skills/luxtronik-ii-protocol/SKILL.md`.
+- Keep device/protocol details in that skill; keep system boundaries and decisions in `architecture/`.
 
-If you'd like, suggestions can be made to:
-- Add Spotless/Checkstyle configuration and example commands
-- Add a small CONTRIBUTING.md or a PR checklist
-- Align CI JDK with the Gradle toolchain (or adjust the toolchain)
+## Future Direction
 
-(End of copilot-instructions.md)
+The intended architecture is:
+
+REST API → Service Layer → Protocol Layer
+
+Avoid increasing controller responsibilities where practical.
+
+## Terminology
+
+- Luxtronik Bridge = this application
+- Luxtronik Controller = controller embedded in the heat pump
+- Historic references to "luxtronic" are legacy naming

@@ -63,10 +63,10 @@ These items represent target architecture objectives and may not yet be implemen
 
 ## Decision Records
 
-Architecture Decision Records (ADRs) are stored under:
+Architecture Decision Records (ADRs) are stored in:
 
 ```text
-architecture/decisions/
+architecture/decisions.md
 ```
 
 and capture significant architectural changes together with their rationale.
